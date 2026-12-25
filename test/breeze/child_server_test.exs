@@ -164,6 +164,25 @@ defmodule Breeze.ChildServerTest do
     def handle_event(_, _, term), do: {:noreply, term}
   end
 
+  defmodule InfoView do
+    use Breeze.View
+
+    def mount(_opts, term), do: {:ok, assign(term, count: 0)}
+
+    def render(assigns) do
+      ~H"""
+      <box>{@count}</box>
+      """
+    end
+
+    def handle_info(:noop, term), do: {:noreply, term}
+
+    def handle_info(:bump, term),
+      do: {:noreply, assign(term, count: term.assigns.count + 1)}
+
+    def handle_info(_, term), do: {:noreply, term}
+  end
+
   defmodule CompactSnapshotView do
     use Breeze.View
 
@@ -216,6 +235,23 @@ defmodule Breeze.ChildServerTest do
     assert %{assigns: %{count: 1}} = :sys.get_state(pid)
     assert {:ok, _acc, box} = Breeze.ChildServer.render(pid, [])
     assert box.content == "1"
+  end
+
+  test "unchanged info messages do not invalidate the parent" do
+    owner = self()
+
+    {:ok, pid} =
+      start_child_server(
+        view: InfoView,
+        invalidate: fn -> send(owner, :invalidated) end
+      )
+
+    send(pid, :noop)
+    _state = :sys.get_state(pid)
+    refute_received :invalidated
+
+    send(pid, :bump)
+    assert_receive :invalidated
   end
 
   test "compact render snapshots retain content and discard transient box layers" do

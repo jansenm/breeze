@@ -462,7 +462,7 @@ defmodule Breeze.ChildServer do
     case handle_view_info(term.view, message, term) do
       {:noreply, next_term} ->
         next_term = prepare_info_reply(next_term, term)
-        notify_invalidate(next_term)
+        if next_term != term, do: notify_invalidate(next_term)
         {:noreply, next_term}
 
       {:noreply, next_term, opts} ->
