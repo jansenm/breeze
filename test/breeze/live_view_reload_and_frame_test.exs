@@ -1,5 +1,131 @@
+defmodule Breeze.LiveView.ReloadAndFrameTest.CoalesceRoot do
+  use Breeze.View
+
+  def mount(_opts, term), do: {:ok, term}
+
+  def render(assigns) do
+    ~H"""
+    <box>idle</box>
+    """
+  end
+
+  def handle_event(_, _, term), do: {:noreply, term}
+end
+
 defmodule Breeze.LiveView.ReloadAndFrameTest do
   use Breeze.TestSupport.LiveViewCase, async: true
+
+  test "queued root invalidations coalesce into one render" do
+    terminal = Termite.Terminal.start(adapter: RecordingAdapter, owner: self())
+
+    {:ok, pid} =
+      start_app_server(
+        view: Breeze.LiveView.ReloadAndFrameTest.CoalesceRoot,
+        terminal: terminal
+      )
+
+    on_exit(fn -> stop_gen_server(pid) end)
+    drain_terminal_writes()
+    state = :sys.get_state(pid)
+    initial_renders = Map.get(state.debug.stats, :render_base_count, 0)
+    initial_invalidations = Map.get(state.debug.stats, :child_invalidated_count, 0)
+
+    :ok = :sys.suspend(pid)
+    Enum.each(1..20, fn _ -> send(pid, :child_invalidated) end)
+    :ok = :sys.resume(pid)
+
+    wait_until(fn ->
+      state = :sys.get_state(pid)
+
+      MapSet.size(state.pending_child_invalidations) == 0 and
+        not state.child_invalidation_flush_scheduled? and
+        Map.get(state.debug.stats, :child_invalidated_count, 0) - initial_invalidations == 20
+    end)
+
+    final = :sys.get_state(pid)
+
+    assert Map.get(final.debug.stats, :render_base_count, 0) - initial_renders == 1
+    assert Map.get(final.debug.stats, :child_invalidated_count, 0) - initial_invalidations == 20
+  end
+
+  test "queued child invalidations coalesce into one child patch" do
+    terminal = Termite.Terminal.start(adapter: RecordingAdapter, owner: self())
+
+    {:ok, pid} = start_app_server(view: HeaderedLiveRoot, terminal: terminal)
+    on_exit(fn -> stop_gen_server(pid) end)
+
+    wait_until(fn ->
+      state = :sys.get_state(pid)
+      Map.has_key?(state.children, "child") and Map.has_key?(state.rendered.elements, "child")
+    end)
+
+    drain_terminal_writes()
+    state = :sys.get_state(pid)
+    initial_renders = Map.get(state.debug.stats, :render_base_count, 0)
+    initial_invalidations = Map.get(state.debug.stats, :child_invalidated_count, 0)
+
+    :ok = :sys.suspend(pid)
+    Enum.each(1..20, fn _ -> send(pid, {:child_invalidated, "child"}) end)
+    :ok = :sys.resume(pid)
+
+    wait_until(fn ->
+      state = :sys.get_state(pid)
+
+      MapSet.size(state.pending_child_invalidations) == 0 and
+        not state.child_invalidation_flush_scheduled? and
+        Map.get(state.debug.stats, :child_invalidated_count, 0) - initial_invalidations == 20
+    end)
+
+    writes = drain_terminal_writes()
+    final = :sys.get_state(pid)
+
+    assert length(writes) == 1
+    assert Map.get(final.debug.stats, :render_base_count, 0) == initial_renders
+    assert final.debug.stats[:last_render_cause] == :child_patch
+    assert Map.get(final.debug.stats, :child_invalidated_count, 0) - initial_invalidations == 20
+  end
+
+  test "root invalidation subsumes pending child invalidations in one render" do
+    terminal = Termite.Terminal.start(adapter: RecordingAdapter, owner: self())
+
+    {:ok, pid} = start_app_server(view: HeaderedLiveRoot, terminal: terminal)
+    on_exit(fn -> stop_gen_server(pid) end)
+
+    wait_until(fn ->
+      state = :sys.get_state(pid)
+      Map.has_key?(state.children, "child") and Map.has_key?(state.rendered.elements, "child")
+    end)
+
+    drain_terminal_writes()
+    state = :sys.get_state(pid)
+    initial_renders = Map.get(state.debug.stats, :render_base_count, 0)
+    initial_invalidations = Map.get(state.debug.stats, :child_invalidated_count, 0)
+
+    :ok = :sys.suspend(pid)
+
+    Enum.each(1..10, fn _ ->
+      send(pid, :child_invalidated)
+      send(pid, {:child_invalidated, "child"})
+    end)
+
+    :ok = :sys.resume(pid)
+
+    wait_until(fn ->
+      state = :sys.get_state(pid)
+
+      MapSet.size(state.pending_child_invalidations) == 0 and
+        not state.child_invalidation_flush_scheduled? and
+        Map.get(state.debug.stats, :child_invalidated_count, 0) - initial_invalidations == 20
+    end)
+
+    final = :sys.get_state(pid)
+
+    assert MapSet.size(final.pending_child_invalidations) == 0
+    assert Map.get(final.debug.stats, :render_base_count, 0) - initial_renders == 1
+    assert final.debug.stats[:last_render_cause] == :child_invalidated
+    assert final.frame.base_output =~ "Count: 0"
+    assert Map.get(final.debug.stats, :child_invalidated_count, 0) - initial_invalidations == 20
+  end
 
   test "server rerenders the current root view when the code reloader detects changes" do
     parent = self()

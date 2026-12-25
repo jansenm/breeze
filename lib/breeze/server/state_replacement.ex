@@ -21,6 +21,8 @@ defmodule Breeze.Server.StateReplacement do
       |> Map.put(:view_pid, nil)
       |> Map.put(:start_opts, runtime_state.start_opts || [])
       |> Map.put(:children, %{})
+      |> Map.put(:pending_child_invalidations, MapSet.new())
+      |> Map.put(:child_invalidation_flush_scheduled?, false)
       |> Map.put(:crash, nil)
       |> put_in([Access.key(:terminal_state), Access.key(:crash_scrollback?)], false)
       |> Input.reset_pipeline(global_keybindings: global_keybindings)

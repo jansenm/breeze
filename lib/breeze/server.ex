@@ -110,6 +110,7 @@ defmodule Breeze.Server do
 
   @flush_input_batch :flush_input_batch
   @flush_input_render :flush_input_render
+  @flush_child_invalidations :flush_child_invalidations
   @input_render_interval_ms 16
   @logger_collector_attempts 3
   defstruct [
@@ -130,6 +131,8 @@ defmodule Breeze.Server do
     :child_process_flags,
     :crash,
     children: %{},
+    pending_child_invalidations: MapSet.new(),
+    child_invalidation_flush_scheduled?: false,
     terminal_state: %State.Terminal{},
     input: %State.Input{},
     frame: %State.Frame{},
@@ -855,31 +858,18 @@ defmodule Breeze.Server do
     {:noreply, state}
   end
 
-  def handle_info(:child_invalidated, %{frame: %{display: display}} = state)
-      when not is_nil(display) do
-    {:noreply, render_frame(Debug.increment_stat(state, :child_invalidated_count))}
-  end
-
   def handle_info(:child_invalidated, state) do
-    state = Debug.increment_stat(state, :child_invalidated_count)
-    {:noreply, maybe_render_base(state, :child_invalidated)}
+    state =
+      state
+      |> Debug.increment_stat(:child_invalidated_count)
+      |> queue_child_invalidation(:root)
+
+    {:noreply, state}
   end
 
   def handle_info({:child_invalidated, _child_id}, %{crash: crash} = state)
       when not is_nil(crash) do
     {:noreply, state}
-  end
-
-  def handle_info({:child_invalidated, child_id}, %{frame: %{display: display}} = state)
-      when not is_nil(display) do
-    state =
-      if debug_child_id?(child_id) do
-        state
-      else
-        Debug.increment_stat(state, :child_invalidated_count)
-      end
-
-    {:noreply, render_frame(state)}
   end
 
   def handle_info({:child_invalidated, child_id}, state) do
@@ -890,7 +880,11 @@ defmodule Breeze.Server do
         Debug.increment_stat(state, :child_invalidated_count)
       end
 
-    {:noreply, maybe_render_invalidated_child(state, child_id)}
+    {:noreply, queue_child_invalidation(state, {:child, child_id})}
+  end
+
+  def handle_info(@flush_child_invalidations, state) do
+    {:noreply, flush_child_invalidations(state)}
   end
 
   def handle_info(@flush_input_batch, %{frame: %{display: display}} = state)
@@ -1711,6 +1705,55 @@ defmodule Breeze.Server do
     state = prune_dead_children(state)
 
     if Process.alive?(pid), do: render_base(state, cause), else: state
+  end
+
+  # Invalidations arrive in bursts (session deltas, tool batches, timers).
+  # Rendering per message paints the same state repeatedly and buries input
+  # behind a render train; record the pending targets and flush once after the
+  # already-queued messages have been folded. A root invalidation renders the
+  # full base frame (including current child snapshots), so it subsumes pending
+  # child targets; with a displayed frame both paths paint that frame.
+  defp queue_child_invalidation(state, target) do
+    state = %{
+      state
+      | pending_child_invalidations: MapSet.put(state.pending_child_invalidations, target)
+    }
+
+    unless state.child_invalidation_flush_scheduled? do
+      send(self(), @flush_child_invalidations)
+      %{state | child_invalidation_flush_scheduled?: true}
+    else
+      state
+    end
+  end
+
+  defp flush_child_invalidations(state) do
+    pending = state.pending_child_invalidations
+
+    state = %{
+      state
+      | pending_child_invalidations: MapSet.new(),
+        child_invalidation_flush_scheduled?: false
+    }
+
+    cond do
+      MapSet.size(pending) == 0 ->
+        state
+
+      MapSet.member?(pending, :root) ->
+        if state.frame.display,
+          do: render_frame(state),
+          else: maybe_render_base(state, :child_invalidated)
+
+      state.frame.display ->
+        render_frame(state)
+
+      true ->
+        Enum.reduce(pending, state, fn
+          {:child, child_id}, acc -> maybe_render_invalidated_child(acc, child_id)
+          _target, acc -> acc
+        end)
+    end
   end
 
   defp maybe_render_invalidated_child(%{frame: %{display: display}} = state, _child_id)
